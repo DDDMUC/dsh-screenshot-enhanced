@@ -1,0 +1,7 @@
+*.bak*
+*.bak
+*.pdb
+*~
+.DS_Store
+node_modules/
+*.log
