@@ -1,7 +1,11 @@
 {
-  "name": "dsh-screenshot",
-  "version": "1.0.6",
-  "description": "Built-in screenshot tool for DeepSeek Harness on Windows: instant region capture, annotations, colour picker, all local.",
+  "name": "dsh-screenshot-enhanced",
+  "version": "0.0.1",
+  "description": "Enhanced screenshot tool for DeepSeek Harness on Windows: region capture, annotations, scrolling long screenshots, customisable global hotkeys, all local.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DDDMUC/dsh-screenshot-enhanced.git"
+  },
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
