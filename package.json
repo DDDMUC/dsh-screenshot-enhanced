@@ -1,6 +1,6 @@
 {
   "name": "dsh-screenshot-enhanced",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Enhanced screenshot tool for DeepSeek Harness on Windows: region capture, annotations, scrolling long screenshots, customisable global hotkeys, all local.",
   "repository": {
     "type": "git",

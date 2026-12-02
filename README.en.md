@@ -112,9 +112,15 @@ layout change there needs a matching update here. Annotations can only be undone
 ## Development
 
 ```powershell
-csc /nologo /target:winexe /optimize+ /out:bin\SnipTool.exe `
-    /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\SnipTool.cs
+cd src
+dotnet build -c Release
+Copy-Item bin\Release\net10.0-windows\SnipTool.* ..\bin\ -Force
 ```
+
+Requires the .NET 10 SDK. `src/SnipTool.csproj` pins `DebugType=none` and
+`PathMap=$(MSBuildProjectDirectory)=/src`, so the build carries no PDB and never
+writes the builder's `C:\Users\<name>\...` path into the DLL's debug directory.
+Do not drop those two settings — the shipped binaries are public.
 
 ## License
 

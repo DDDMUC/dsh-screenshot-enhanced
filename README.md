@@ -82,6 +82,7 @@ ack：进程僵死能被立刻发现。主题与界面语言随请求下发。�
 ```
 bin/SnipTool.exe      预编译原生工具
 src/SnipTool.cs       全部 C# 源码（单文件）
+src/SnipTool.csproj   编译配置（含去 PDB 路径的隐私设置）
 lib/index.js          插件 host：唤醒、主题、语言、路由
 lib/client.js         网页按钮与菜单
 cordis.patch.yml      插件注册
@@ -105,9 +106,15 @@ cordis.patch.yml      插件注册
 ## 开发
 
 ```powershell
-csc /nologo /target:winexe /optimize+ /out:bin\SnipTool.exe `
-    /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\SnipTool.cs
+cd src
+dotnet build -c Release
+Copy-Item bin\Release\net10.0-windows\SnipTool.* ..\bin\ -Force
 ```
+
+需要 .NET 10 SDK。`src/SnipTool.csproj` 里固定了 `DebugType=none` 与
+`PathMap=$(MSBuildProjectDirectory)=/src`：编译产物不带 PDB，也就不会把编译机器的
+`C:\Users\<用户名>\...` 路径写进 DLL 的调试目录。改编译配置时别把这两项删了——
+发布出去的二进制是公开的。
 
 ## 许可证
 

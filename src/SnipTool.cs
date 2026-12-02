@@ -19,6 +19,85 @@ static class Program
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
     [DllImport("user32.dll")] static extern IntPtr SetActiveWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    // Hotkeys live in the resident (--serve) process, so they ship with the plugin:
+    // no separate listener. Defaults F9 + Alt+S; user can customise via the DSH
+    // settings panel, which writes %LOCALAPPDATA%\dsh-shotkit\hotkeys.json.
+    internal const uint HOTKEY_MOD = 0x0;      // no modifier
+    internal const uint HOTKEY_VK = 0x78;      // F9 default
+    internal const uint ALT_S_MOD = 0x1;       // MOD_ALT
+    internal const uint ALT_S_VK = 0x53;       // S default
+    internal const int HOTKEY_ID_F9 = 1;
+    internal const int HOTKEY_ID_ALT = 2;
+
+    internal class HotkeyConfig
+    {
+        public uint mod { get; set; }
+        public uint vk { get; set; }
+    }
+    internal static string HotkeyConfigPath
+    {
+        get
+        {
+            string root = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (string.IsNullOrEmpty(root)) root = System.IO.Path.GetTempPath();
+            return System.IO.Path.Combine(root, "dsh-shotkit", "hotkeys.json");
+        }
+    }
+    // Returns the two configured keys as (mod, vk); falls back to defaults.
+    internal static void ReadHotkeys(out uint mod1, out uint vk1, out uint mod2, out uint vk2)
+    {
+        mod1 = HOTKEY_MOD; vk1 = HOTKEY_VK; mod2 = ALT_S_MOD; vk2 = ALT_S_VK;
+        try
+        {
+            string json = System.IO.File.ReadAllText(HotkeyConfigPath);
+            using (var doc = System.Text.Json.JsonDocument.Parse(json))
+            {
+                var root = doc.RootElement;
+                System.Text.Json.JsonElement arr;
+                if (root.ValueKind == System.Text.Json.JsonValueKind.Array) arr = root;
+                else if (root.TryGetProperty("keys", out arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array) { }
+                else return;
+                int i = 0;
+                foreach (var el in arr.EnumerateArray())
+                {
+                    uint m = 0, v = 0;
+                    if (el.TryGetProperty("mod", out var me)) m = (uint)me.GetInt32();
+                    if (el.TryGetProperty("vk", out var ve)) v = (uint)ve.GetInt32();
+                    if (v == 0) continue;
+                    if (i == 0) { mod1 = m; vk1 = v; }
+                    else if (i == 1) { mod2 = m; vk2 = v; }
+                    i++;
+                    if (i >= 2) break;
+                }
+            }
+        }
+        catch (Exception) { }
+    }
+
+    internal static readonly System.Threading.ManualResetEvent HotkeyEvent =
+        new System.Threading.ManualResetEvent(false);
+    internal static Thread hotkeyThread;
+
+    internal static void StartHotkey()
+    {
+        if (hotkeyThread != null) return;
+        try
+        {
+            var t = new Thread(() =>
+            {
+                try { Application.Run(new HotkeyHost()); }
+                catch (Exception ex) { TLog("hotkey host error: " + ex.Message); }
+            });
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            hotkeyThread = t;
+        }
+        catch (Exception ex) { TLog("hotkey start error: " + ex.Message); }
+    }
 
     // Held for the whole run: a second copy of the tool just exits instead of
     // stacking another full-screen overlay on top of the first.
@@ -139,19 +218,32 @@ static class Program
         // Warm mode: first call runs a session, then the process waits for the next one so
         // the plugin's button feels instant instead of paying the startup every time.
         StartPipeServer(parentPid);
+        StartHotkey();   // F9 lives inside this resident process (part of the plugin)
         if (showNow) RunSession(hide);
         else WarmUpStatics();
         TrimIdle();      // waiting around must not cost 30 MB of working set
         long idleDeadline = Environment.TickCount + idleMs;
+        var waitHandles = new WaitHandle[] { RequestEvent, HotkeyEvent };
         while (true)
         {
-            if (!RequestEvent.WaitOne(2000))
+            int fired = WaitHandle.WaitAny(waitHandles, 2000);
+            if (fired == WaitHandle.WaitTimeout)
             {
                 if (parentPid != 0 && !ParentAlive(parentPid)) break;
                 if (Environment.TickCount >= idleDeadline) break;
                 continue;
             }
-            string request = PendingRequest ?? "show";
+            string request;
+            if (fired == 1)
+            {
+                // F9 pressed: treat exactly like a "show" request from the host.
+                HotkeyEvent.Reset();
+                request = "show";
+            }
+            else
+            {
+                request = PendingRequest ?? "show";
+            }
             PendingRequest = null;
             idleDeadline = Environment.TickCount + idleMs;
             Program.TLog("serve: wake [" + request + "]");
@@ -339,6 +431,88 @@ static class Program
     }
 }
 
+// Hidden message-only-ish window that owns the global F9 hotkey. It runs on its
+// own STA thread for the lifetime of the resident --serve process.
+public class HotkeyHost : Form
+{
+    System.Windows.Forms.Timer reloadTimer;
+    DateTime configStamp = DateTime.MinValue;
+    bool[] registered = new bool[2];
+
+    public HotkeyHost()
+    {
+        ShowInTaskbar = false;
+        WindowState = FormWindowState.Minimized;
+        FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        Opacity = 0;
+        ShowIcon = false;
+        ControlBox = false;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        RegisterFromConfig();
+        // Re-read the config periodically; the DSH settings panel writes it and we
+        // pick up changes without a pipe or a process restart.
+        reloadTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        reloadTimer.Tick += (s, ev) => RegisterFromConfig();
+        reloadTimer.Start();
+    }
+
+    void RegisterFromConfig()
+    {
+        string path = Program.HotkeyConfigPath;
+        DateTime stamp;
+        try { stamp = System.IO.File.Exists(path) ? System.IO.File.GetLastWriteTimeUtc(path) : DateTime.MinValue; }
+        catch { stamp = DateTime.MinValue; }
+        if (stamp == configStamp) return;   // unchanged
+        configStamp = stamp;
+
+        // Unregister whatever is currently held.
+        for (int i = 0; i < registered.Length; i++)
+        {
+            if (!registered[i]) continue;
+            try { Program.UnregisterHotKey(Handle, i + 1); } catch { }
+            registered[i] = false;
+        }
+
+        Program.ReadHotkeys(out uint m1, out uint v1, out uint m2, out uint v2);
+        uint[] mods = { m1, m2 }, vks = { v1, v2 };
+        for (int i = 0; i < 2; i++)
+        {
+            try
+            {
+                registered[i] = Program.RegisterHotKey(Handle, i + 1, mods[i], vks[i]);
+                Program.TLog("hotkey[" + i + "] mod=" + mods[i] + " vk=" + vks[i] + " ok=" + registered[i]);
+            }
+            catch (Exception ex) { Program.TLog("hotkey[" + i + "] error: " + ex.Message); }
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x0312)  // WM_HOTKEY
+        {
+            int id = m.WParam.ToInt32();
+            Program.TLog("hotkey pressed id=" + id);
+            Program.HotkeyEvent.Set();   // any configured key opens the capture overlay
+        }
+        base.WndProc(ref m);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (reloadTimer != null) { reloadTimer.Stop(); reloadTimer.Dispose(); }
+        for (int i = 0; i < registered.Length; i++)
+        {
+            if (!registered[i]) continue;
+            try { Program.UnregisterHotKey(Handle, i + 1); } catch { }
+        }
+        base.OnFormClosing(e);
+    }
+}
+
 public class Anno
 {
     public string Tool;
@@ -349,6 +523,7 @@ public class Anno
     public Color Color;    // and its colour
     public bool Filled;    // boxes drawn solid instead of stroked
     public int BoxW;      // text: wrap width used when it was typed
+    public int Block;     // mosaic: pixel block size (8-24)
     // Cached TextBounds result: the measure needs a Graphics plus a Font and used to run
     // on every paint and every hit test.
     internal string MeasText;
@@ -368,12 +543,47 @@ public class SnipForm : Form
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int index);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int index, int value);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
+    [DllImport("gdi32.dll")] static extern int CombineRgn(IntPtr dst, IntPtr r1, IntPtr r2, int mode);
+    [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+    const int RGN_DIFF = 4;
+
+    // Long capture view: punch a hole over the selection so the user sees the live
+    // window scrolling there (WeChat/QQ behaviour); keep the rest frozen + dimmed.
+    // We do NOT use WDA_EXCLUDEFROMCAPTURE here: that flag hides our window from
+    // EVERY capturer, including WeChat/QQ's own snipping tool, so the user cannot
+    // capture our overlay together with theirs. The hole alone is enough — grabs
+    // only read the selection rect, which shows the live window below.
+    void BeginLongCaptureView(Rectangle sel)
+    {
+        int ex = GetWindowLong(Handle, -20);
+        SetWindowLong(Handle, -20, ex | 0x20);   // WS_EX_TRANSPARENT: wheel/click pass through
+        IntPtr whole = CreateRectRgn(0, 0, Width, Height);
+        int l = sel.X - origin.X - 2, t = sel.Y - origin.Y - 2;
+        int r = sel.Right - origin.X + 2, b = sel.Bottom - origin.Y + 2;
+        IntPtr hole = CreateRectRgn(l, t, r, b);
+        IntPtr combined = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(combined, whole, hole, RGN_DIFF);
+        SetWindowRgn(Handle, combined, true);
+        DeleteObject(whole); DeleteObject(hole);
+        // SetWindowRgn takes ownership of 'combined'.
+    }
+
+    void EndLongCaptureView()
+    {
+        SetWindowRgn(Handle, IntPtr.Zero, true);       // restore full window
+        int ex = GetWindowLong(Handle, -20);
+        SetWindowLong(Handle, -20, ex & ~0x20);
+    }
 
     Bitmap screen;
     Point origin;
     Rectangle sel;
     bool hasSel;
     string tool = "select";
+    string emojiChar = "😀";   // last emoji chosen in the emoji picker
+    Bitmap longResult;          // stitched long-screenshot, takes over RenderResult when set
     readonly List<Anno> annos = new List<Anno>();
     Anno draft;
     int dragMode; // 1 new, 2 move, 3 resize, 4 pending click
@@ -539,9 +749,14 @@ public class SnipForm : Form
         bar.Add("arrow", Program.T("箭头", "Arrow"), () => ToggleTool("arrow"), Icons.Arrow);
         bar.Add("rect", Program.T("矩形", "Rectangle"), () => ToggleTool("rect"), Icons.Rect);
         bar.Add("ellipse", Program.T("椭圆", "Ellipse"), () => ToggleTool("ellipse"), Icons.Ellipse);
+        bar.Add("mosaic", Program.T("马赛克", "Mosaic"), () => ToggleTool("mosaic"), Icons.Mosaic);
+        bar.Add("emoji", Program.T("表情", "Emoji"), PickEmoji, Icons.Emoji);
         bar.Add("text", Program.T("文本", "Text"), () => ToggleTool("text"), Icons.Text);
         bar.Add("undo", Program.T("撤销", "Undo"), UndoLast, Icons.Undo);
+        bar.Add("long", Program.T("长截图（滚动拼接）", "Long screenshot"), LongCapture, Icons.Long);
         bar.Add("save", Program.T("下载", "Save"), SaveToFile, Icons.Save);
+        bar.Add("pin", Program.T("钉在屏幕", "Pin to screen"), PinToScreen, Icons.Pin);
+        bar.Add("share", Program.T("分享（复制并保存到图片文件夹）", "Share (copy + save)"), ShareImage, Icons.Share);
         bar.Add("close", Program.T("退出", "Cancel"), () => Close(), Icons.Close);
         bar.Add("done", Program.T("完成", "Done"), () => CopyAndClose(), Icons.Check);
         bar.Strip.PenWidth = 5;
@@ -981,7 +1196,7 @@ public class SnipForm : Form
     }
 
     // Ink settings, one pair per tool: the option panel edits whichever tool is active.
-    static readonly string[] InkTools = { "pen", "line", "arrow", "rect", "ellipse", "text" };
+    static readonly string[] InkTools = { "pen", "line", "arrow", "rect", "ellipse", "mosaic", "text" };
     readonly System.Collections.Generic.Dictionary<string, int> inkWidths =
         new System.Collections.Generic.Dictionary<string, int>();
     readonly System.Collections.Generic.Dictionary<string, Color> inkColors =
@@ -1089,6 +1304,128 @@ public class SnipForm : Form
             }
         }
     }
+    // Open a small emoji picker; the chosen glyph becomes the "emoji" stamp tool.
+    void PickEmoji()
+    {
+        if (closing || IsDisposed) return;
+        using (var picker = new EmojiPicker(emojiChar))
+        {
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            emojiChar = picker.Chosen;
+            SetTool("emoji");
+        }
+    }
+
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+
+    // Pin the captured (annotated) region as a frameless always-on-top window.
+    void PinToScreen()
+    {
+        if (closing || IsDisposed) return;
+        if (!hasSel || sel.Width < 8 || sel.Height < 8) return;
+        try
+        {
+            var img = RenderResult();
+            var pin = new PinForm(img);
+            pin.Show(this);
+            Close();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, Program.T("钉住失败：", "Pin failed: ") + ex.Message, Program.T("截图", "Screenshot"));
+        }
+    }
+
+    // Grab the current screen contents of a physical-pixel rectangle.
+    public static Bitmap GrabRegionPublic(Rectangle r)
+    {
+        var bmp = new Bitmap(Math.Max(1, r.Width), Math.Max(1, r.Height));
+        using (var g = Graphics.FromImage(bmp))
+            g.CopyFromScreen(r.X, r.Y, 0, 0, r.Size);
+        return bmp;
+    }
+    static Bitmap GrabRegion(Rectangle r) { return GrabRegionPublic(r); }
+
+    // WeChat-style long screenshot: the user scrolls by hand, we keep grabbing
+    // frames and stitching in the background, and Enter finishes / Esc cancels.
+    void LongCapture()
+    {
+        if (closing || IsDisposed) return;
+        if (!hasSel || sel.Width < 8 || sel.Height < 8)
+        {
+            bool prevTop = TopMost;
+            TopMost = false;
+            try { MessageBox.Show(this, Program.T("请先框选要滚动的区域，再点长截图", "Select the region to scroll first, then click long screenshot"), Program.T("长截图", "Long screenshot")); }
+            finally { TopMost = prevTop; }
+            return;
+        }
+
+        // Punch a hole over the selection: the live window shows through and scrolls,
+        // the rest stays frozen. Grab reads only the hole rect, so our own chrome is
+        // never captured — and unlike WDA, our window stays visible to other
+        // snipping tools (WeChat/QQ), so the user can capture them together.
+        bool barWasVisible = bar != null && bar.Visible;
+        Point oldCursor = Cursor.Position;
+        // Record the window under the selection; focus is handed back AFTER form.Show
+        // (Show steals focus, so doing it here would be undone).
+        UpdateHover(new Point(sel.X + sel.Width / 2 - origin.X, sel.Y + sel.Height / 2 - origin.Y));
+        BeginLongCaptureView(sel);
+        if (bar != null && bar.Visible) bar.Hide();
+        Invalidate();
+        Application.DoEvents();
+
+        var form = new LongCaptureForm(sel, this, hoverHwnd);
+        form.FormClosed += (s2, e2) =>
+        {
+            try { SetCursorPos(oldCursor.X, oldCursor.Y); } catch { }
+            EndLongCaptureView();
+            if (barWasVisible && bar != null && !bar.IsDisposed && !bar.Visible)
+            {
+                try { bar.Show(); } catch { /* closing: toolbar restoration is cosmetic */ }
+            }
+            Invalidate();
+            Application.DoEvents();
+            if (form.Accepted)
+            {
+                var result = form.GetResult();
+                if (result != null)
+                {
+                    // Defer: closing the owner from inside its FormClosed handler is
+                    // what threw "already visible form cannot be shown modal".
+                    try { BeginInvoke((MethodInvoker)(() => { longResult = result; CopyAndClose(); })); }
+                    catch { longResult = result; CopyAndClose(); }
+                }
+            }
+        };
+        form.Show(this);   // non-modal overlay
+        // Show() took focus; hand it back to the captured window so the WHEEL goes
+        // there — including inner scroll panes (the DSH sidebar), which need focus.
+        ForceForegroundWindow(hoverHwnd);
+    }
+
+    // "Share" in a DSH context means: put the image on the clipboard (as done)
+    // and also drop a durable copy into Pictures so it can be attached elsewhere.
+    void ShareImage()
+    {
+        if (closing || IsDisposed) return;
+        if (!hasSel || sel.Width < 2 || sel.Height < 2) return;
+        try
+        {
+            using (var bmp = RenderResult())
+            {
+                Clipboard.SetImage(bmp);
+                var dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "DSH截图");
+                System.IO.Directory.CreateDirectory(dir);
+                var file = System.IO.Path.Combine(dir, "截图-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".png");
+                bmp.Save(file, ImageFormat.Png);
+                Program.TLog("share saved " + file);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(Program.T("分享失败：", "Share failed: ") + ex.Message, Program.T("截图", "Screenshot"));
+        }
+    }
     void PositionChrome()
     {
         if (closing || IsDisposed) return;
@@ -1189,6 +1526,31 @@ public class SnipForm : Form
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
+    // Give an arbitrary window focus even though we are a detached process: Windows
+    // blocks a plain SetForegroundWindow from a background process, so attach to the
+    // current foreground thread first. Used to hand the wheel back to the window
+    // being captured (its inner scroll areas need focus, not just the top-level HWND).
+    static void ForceForegroundWindow(IntPtr target)
+    {
+        if (target == IntPtr.Zero) return;
+        try
+        {
+            var fg = GetForegroundWindow();
+            uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, IntPtr.Zero);
+            uint targetThread = GetWindowThreadProcessId(target, IntPtr.Zero);
+            uint myThread = GetCurrentThreadId();
+            bool attachedFg = fgThread != 0 && fgThread != myThread && AttachThreadInput(fgThread, myThread, true);
+            bool attachedTarget = targetThread != 0 && targetThread != myThread && AttachThreadInput(targetThread, myThread, true);
+            try { SetForegroundWindow(target); }
+            finally
+            {
+                if (attachedFg) AttachThreadInput(fgThread, myThread, false);
+                if (attachedTarget) AttachThreadInput(targetThread, myThread, false);
+            }
+        }
+        catch (Exception) { }
+    }
+
     // The tool is spawned detached from the app, so Windows refuses it the foreground
     // and the keyboard (Esc/Enter/Ctrl+Z) stays dead until the user clicks once.
     // Attaching to the current foreground thread lifts that restriction.
@@ -1274,6 +1636,7 @@ public class SnipForm : Form
     // Cached: this runs for every window under the pointer on every mouse move.
     static readonly int MyPid = Process.GetCurrentProcess().Id;
     readonly StringBuilder hoverClass = new StringBuilder(256);
+    IntPtr hoverHwnd = IntPtr.Zero;   // top-level window under the cursor, for long-capture scroll focus
 
     void UpdateHover(Point p)
     {
@@ -1313,6 +1676,7 @@ public class SnipForm : Form
                                 if (rect.Width > 0 && rect.Height > 0)
                                 {
                                     hoverRect = rect;
+                                    hoverHwnd = root;
                                     hasHover = true;
                                     return;
                                 }
@@ -1500,6 +1864,14 @@ public class SnipForm : Form
                     Invalidate();
                     return;
                 }
+                if (tool == "emoji")
+                {
+                    var ea = new Anno { Tool = "text", Text = emojiChar, Width = 26, Points = { e.Location } };
+                    annos.Add(ea);
+                    undoSteps.Add(new UndoStep { Anno = ea, Points = null });
+                    Invalidate();
+                    return;
+                }
                 if (tool == "text")
                 {
                     KeepBarOnTop();
@@ -1507,7 +1879,7 @@ public class SnipForm : Form
                     pendingEditorTarget = null;
                     return;
                 }
-                draft = new Anno { Tool = tool, Points = { e.Location }, Width = InkWidth, Color = InkColor, Filled = ToolCanFill && InkFilled };
+                draft = new Anno { Tool = tool, Points = { e.Location }, Width = InkWidth, Color = InkColor, Filled = ToolCanFill && InkFilled, Block = Math.Max(8, InkWidth * 3) };
                 Invalidate();
                 return;
             }
@@ -2239,12 +2611,13 @@ public class SnipForm : Form
 
     Bitmap RenderResult()
     {
+        if (longResult != null) return longResult;
         var bmp = new Bitmap(sel.Width, sel.Height);
         using (var g = Graphics.FromImage(bmp))
         {
             g.DrawImage(screen, new Rectangle(0, 0, sel.Width, sel.Height), sel, GraphicsUnit.Pixel);
             g.TranslateTransform(-sel.X, -sel.Y);
-            foreach (var a in annos) DrawAnno(g, a);
+            foreach (var a in annos) DrawAnno(g, a, screen);
         }
         return bmp;
     }
@@ -2277,6 +2650,8 @@ public class SnipForm : Form
     }
 
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
 
     // After "done" the image is already on the clipboard; bring DSH forward and press
     // Ctrl+V so it lands in the composer exactly like a manual paste.
@@ -2298,14 +2673,54 @@ public class SnipForm : Form
         catch (Exception) { }
     }
 
-    void DrawAnno(Graphics g, Anno a)
+    void DrawAnno(Graphics g, Anno a, Image source = null)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var pen = new Pen(Color.FromArgb(255, 59, 48), 3))
         using (var brush = new SolidBrush(Color.FromArgb(255, 59, 48)))
         {
             var pts = a.Points;
-            if (a.Tool == "pen")
+            if (a.Tool == "mosaic" && pts.Count > 1 && source != null)
+            {
+                var r = Normalize(pts[0], pts[pts.Count - 1]);
+                if (r.Width > 1 && r.Height > 1)
+                {
+                    int block = a.Block > 0 ? a.Block : 12;
+                    int cols = Math.Max(1, (int)Math.Ceiling((double)r.Width / block));
+                    int rows = Math.Max(1, (int)Math.Ceiling((double)r.Height / block));
+                    using (var small = new Bitmap(cols, rows))
+                    {
+                        // Sample the average colour of each block from the original screen.
+                        for (int cy = 0; cy < rows; cy++)
+                        {
+                            for (int cx = 0; cx < cols; cx++)
+                            {
+                                int sx = r.X + cx * block;
+                                int sy = r.Y + cy * block;
+                                int sw = Math.Min(block, r.Right - sx);
+                                int sh = Math.Min(block, r.Bottom - sy);
+                                long rr = 0, gg = 0, bb = 0, n = 0;
+                                int step = Math.Max(1, Math.Min(sw, sh) / 5);
+                                for (int yy = sy; yy < sy + sh; yy += step)
+                                {
+                                    if (yy < 0 || yy >= source.Height) continue;
+                                    for (int xx = sx; xx < sx + sw; xx += step)
+                                    {
+                                        if (xx < 0 || xx >= source.Width) continue;
+                                        Color c = ((Bitmap)source).GetPixel(xx, yy);
+                                        rr += c.R; gg += c.G; bb += c.B; n++;
+                                    }
+                                }
+                                if (n > 0) small.SetPixel(cx, cy, Color.FromArgb(255, (int)(rr / n), (int)(gg / n), (int)(bb / n)));
+                            }
+                        }
+                        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        g.DrawImage(small, r);
+                        g.InterpolationMode = InterpolationMode.Bilinear;
+                    }
+                }
+            }
+            else if (a.Tool == "pen")
             {
                 using (var ink = new Pen(a.Color.IsEmpty ? Color.FromArgb(255, 59, 48) : a.Color, a.Width > 0 ? a.Width : 4))
                 {
@@ -2387,7 +2802,8 @@ public class SnipForm : Form
             {
                 int px = a.Width > 0 ? a.Width : 16;
                 int wrapW = a.BoxW > 0 ? a.BoxW : 320;
-                using (var f = new Font("Microsoft YaHei UI", px))
+                bool isEmoji = !string.IsNullOrEmpty(a.Text) && a.Text.Length > 0 && (int)a.Text[0] > 127;
+                using (var f = new Font(isEmoji ? "Segoe UI Emoji" : "Microsoft YaHei UI", px))
                 using (var tb = new SolidBrush(a.Color.IsEmpty ? Color.FromArgb(255, 59, 48) : a.Color))
                     g.DrawString(a.Text ?? "", f, tb,
                         new RectangleF(pts[0].X, pts[0].Y, wrapW, 10000f));
@@ -2572,9 +2988,9 @@ public class SnipForm : Form
             foreach (var a in annos)
             {
                 if (a == editingAnno) continue;
-                DrawAnno(bg, a);
+                DrawAnno(bg, a, screen);
             }
-            if (draft != null) DrawAnno(bg, draft);
+            if (draft != null) DrawAnno(bg, draft, screen);
             if (Adjustable(activeAnno))
             {
                 // Ellipse: a thin box joins the handles (the curve never reaches the
@@ -3722,6 +4138,60 @@ public static class Icons
         g.Restore(st);
     });
 
+    // Pushpin glyph for "pin to screen".
+    public static readonly Action<Graphics, Rectangle, Color> Pin = Icon((g, c) =>
+    {
+        using (var p = Stroke(c))
+        using (var b = new SolidBrush(c))
+        {
+            g.DrawLine(p, 8f, 3f, 14f, 3f);
+            g.DrawLine(p, 10f, 3f, 9.5f, 9f);
+            g.DrawLine(p, 6f, 12f, 16f, 12f);
+            g.DrawLine(p, 9.5f, 9f, 6f, 12f);
+            g.DrawLine(p, 9.5f, 9f, 16f, 12f);
+            g.FillEllipse(b, 8.5f, 12.5f, 2f, 6f);
+        }
+    });
+
+    // Two stacked sheets with a down arrow: scroll-and-stitch long screenshot.
+    public static readonly Action<Graphics, Rectangle, Color> Long = Icon((g, c) =>
+    {
+        using (var p = Stroke(c))
+        {
+            g.DrawRectangle(p, 4f, 3f, 11f, 14f);
+            g.DrawLine(p, 8f, 6f, 12f, 6f);
+            g.DrawLine(p, 8f, 9f, 12f, 9f);
+            g.DrawLine(p, 9.5f, 11f, 9.5f, 19f);
+            g.DrawLine(p, 7.5f, 17f, 9.5f, 19f);
+            g.DrawLine(p, 11.5f, 17f, 9.5f, 19f);
+        }
+    });
+
+    // Smiley glyph for the emoji toolbar button.
+    public static readonly Action<Graphics, Rectangle, Color> Emoji = Icon((g, c) =>
+    {
+        using (var p = Stroke(c))
+        using (var b = new SolidBrush(c))
+        {
+            g.DrawEllipse(p, 3f, 3f, 16f, 16f);
+            g.FillEllipse(b, 7.5f, 8.5f, 2f, 2f);
+            g.FillEllipse(b, 12.5f, 8.5f, 2f, 2f);
+            g.DrawArc(p, 7f, 10f, 8f, 6f, 20f, 140f);
+        }
+    });
+
+    // Share = image goes to clipboard plus a durable copy in Pictures.
+    public static readonly Action<Graphics, Rectangle, Color> Share = Icon((g, c) =>
+    {
+        using (var p = Stroke(c))
+        {
+            g.DrawRectangle(p, 3f, 7f, 11f, 10f);
+            g.DrawLine(p, 14f, 12f, 20f, 6f);
+            g.DrawLine(p, 15f, 6f, 20f, 6f);
+            g.DrawLine(p, 20f, 6f, 20f, 11f);
+        }
+    });
+
     // Undo is dimmed while there is nothing to undo.
     public static bool UndoEnabled = true;
 
@@ -3977,6 +4447,740 @@ public class LoupeForm : Form
             using (var edge = new Pen(Color.FromArgb(dark ? 110 : 46, 0, 0, 0), 2))
                 g.DrawPath(edge, path);
         }
+    }
+
+}
+
+// A compact emoji picker. Selecting a glyph closes the dialog with OK and the
+// glyph is stored in Chosen; the caller then enters the "emoji" stamp tool.
+public class EmojiPicker : Form
+{
+    public string Chosen { get; private set; }
+    static readonly string[] Glyphs = {
+        "😀","😂","🥰","😍","🤔","😭","😡","😱","🥳","😎","🤩","😴",
+        "👍","👎","👏","🙏","💪","🤝","✌️","🤞","👌","🤙","👀","🧠",
+        "❤️","💔","💯","🔥","✨","🎉","⭐","🌈","☀️","🌙","🍀","💡",
+        "✅","❌","⚠️","❓","❗","💬","🔔","🏆","🎯","🚀","💰","📌"
+    };
+
+    public EmojiPicker(string current)
+    {
+        Chosen = current;
+        Text = Program.T("选择表情", "Choose emoji");
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterScreen;
+        MaximizeBox = false; MinimizeBox = false;
+        BackColor = Program.DarkMode ? Color.FromArgb(32, 32, 32) : Color.White;
+        ForeColor = Program.DarkMode ? Color.White : Color.Black;
+
+        var grid = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(10), WrapContents = true };
+        foreach (var gl in Glyphs)
+        {
+            var b = new Button
+            {
+                Text = gl,
+                Font = new Font("Segoe UI Emoji", 18f),
+                Width = 44, Height = 44,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = gl == current
+                    ? (Program.DarkMode ? Color.FromArgb(70, 70, 90) : Color.FromArgb(220, 232, 250))
+                    : (Program.DarkMode ? Color.FromArgb(45, 45, 45) : Color.White),
+                ForeColor = ForeColor,
+            };
+            b.FlatAppearance.BorderSize = 0;
+            var picked = gl;
+            b.Click += (s, e) => { Chosen = picked; DialogResult = DialogResult.OK; Close(); };
+            grid.Controls.Add(b);
+        }
+        Controls.Add(grid);
+        var hint = new Label { Text = Program.T("选一个，然后在截图上点击放置", "Pick one, then click on the screenshot to place"), Dock = DockStyle.Bottom, Height = 26, TextAlign = ContentAlignment.MiddleCenter, ForeColor = ForeColor };
+        Controls.Add(hint);
+        ClientSize = new Size(300, grid.Height + hint.Height + 6);
+    }
+}
+
+// A frameless, always-on-top image window. Drag to move; double-click, right
+// click or Esc closes it. This is the "pin to screen" feature.
+public class PinForm : Form
+{
+    Point dragStart;
+    bool dragging;
+    readonly PictureBox pic;
+
+    public PinForm(Image img)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        ShowInTaskbar = false;
+        BackColor = Color.FromArgb(40, 40, 40);
+        Padding = new Padding(2);
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+        pic = new PictureBox { Image = img, SizeMode = PictureBoxSizeMode.AutoSize, BackColor = Color.Black };
+        pic.MouseDown += (s, e) =>
+        {
+            if (e.Button == MouseButtons.Right) { Close(); return; }
+            if (e.Button == MouseButtons.Left) { dragging = true; dragStart = e.Location; }
+        };
+        pic.MouseMove += (s, e) =>
+        {
+            if (dragging) Location = new Point(Location.X + e.X - dragStart.X, Location.Y + e.Y - dragStart.Y);
+        };
+        pic.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) dragging = false; };
+        pic.MouseDoubleClick += (s, e) => Close();
+        Controls.Add(pic);
+
+        // Start near the top-right, fully on-screen.
+        var area = SystemInformation.WorkingArea;
+        int x = Math.Max(area.Left, Math.Min(area.Right - img.Width - 20, area.Right - img.Width - 40));
+        int y = Math.Max(area.Top, area.Top + 40);
+        Location = new Point(x, y);
+        KeyPreview = true;
+        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && pic != null && pic.Image != null) { var im = pic.Image; pic.Image = null; im.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+// WeChat-style long screenshot session. The user scrolls the target window by
+// hand; a timer grabs the selected region repeatedly and stitches overlapping
+// frames into one tall image. Enter finishes, Esc cancels. The stitching uses a
+// row-wise scanline match (independent implementation, same idea as the classic
+// scrolling-capture algorithms) so it is exact on static screen content.
+// Small live thumbnail of the growing long-capture result.
+public class PreviewBox : Control
+{
+    public Bitmap Source { get; set; }
+    public PreviewBox()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        if (Source == null)
+        {
+            TextRenderer.DrawText(g, Program.T("等待第一帧…", "Waiting for first frame..."), Font, ClientRectangle, Color.Gray,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            return;
+        }
+        // Like QQ/WeChat: fill the preview width with the stitched image and show
+        // the most recently captured part (bottom of the growing image), so text
+        // stays close to readable and the user sees where the scroll has reached.
+        double scale = (double)(ClientSize.Width - 6) / Source.Width;
+        if (scale <= 0) scale = 0.01;
+        int w = Math.Max(1, (int)(Source.Width * scale));
+        int h = Math.Max(1, (int)(Source.Height * scale));
+        int x = (ClientSize.Width - w) / 2;
+        int y = 3;
+        // Bottom-aligned crop: keep the newest strip visible, cut the old top.
+        if (h > ClientSize.Height - 6)
+            y = 3 - (h - (ClientSize.Height - 6));
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.DrawImage(Source, new Rectangle(x, y, w, h));
+    }
+}
+
+// A click-through window that draws only the selection border while a long
+// capture is active. Uses a real layered window (UpdateLayeredWindow) so only
+// the 2px blue line is visible — everything else is truly transparent, with no
+// grey wash over the screen. Covering just the region (not the whole virtual
+// screen) also keeps the wheel reaching the window underneath.
+public class SelectionOverlay : Form
+{
+    [StructLayout(LayoutKind.Sequential)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdc, ref Point pptDst, ref Size psize, IntPtr hdcSrc, ref Point pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr h);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr h, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr h);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+    readonly Rectangle region;
+    readonly int pad = 4;
+
+    public SelectionOverlay(Rectangle region)
+    {
+        this.region = region;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = new Rectangle(region.X - pad, region.Y - pad, region.Width + pad * 2, region.Height + pad * 2);
+        TopMost = true;
+        ShowInTaskbar = false;
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x80000 | 0x20;   // WS_EX_LAYERED | WS_EX_TRANSPARENT
+            return cp;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int w = Width, h = Height;
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                using (var pen = new Pen(Program.Accent, 2f))
+                    g.DrawRectangle(pen, pad - 1, pad - 1, region.Width + 2, region.Height + 2);
+            }
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            IntPtr memDc = CreateCompatibleDC(hdc);
+            IntPtr hBmp = bmp.GetHbitmap(Color.Transparent);
+            IntPtr old = SelectObject(memDc, hBmp);
+            var pDst = new Point(Location.X, Location.Y);
+            var pSrc = Point.Empty;
+            var sz = new Size(w, h);
+            var blend = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+            UpdateLayeredWindow(Handle, hdc, ref pDst, ref sz, memDc, ref pSrc, 0, ref blend, 2); // ULW_ALPHA
+            SelectObject(memDc, old);
+            DeleteObject(hBmp);
+            DeleteDC(memDc);
+            ReleaseDC(IntPtr.Zero, hdc);
+        }
+    }
+}
+
+public class LongCaptureForm : Form
+{
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+    const uint WDA_EXCLUDE = 0x11;
+
+    // Stay out of the way at show time so focus keeps its previous owner (the page
+    // under the hole). Windows routes the wheel to the FOCUSED window, so this is
+    // what lets the user scroll the page with the preview already on screen.
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out WRECT r);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int index);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+
+    [StructLayout(LayoutKind.Sequential)] struct WRECT { public int Left, Top, Right, Bottom; }
+
+    // Focus is not where the wheel is sent from half the time: a click on the
+    // preview, or the page losing activation, parks the wheel here instead. Re-send
+    // it to whatever foreign window actually sits under the pointer, so scrolling
+    // works no matter who owns focus.
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x020A || m.Msg == 0x020E)   // WM_MOUSEWHEEL / WM_MOUSEHWHEEL
+        {
+            long lp = m.LParam.ToInt64();
+            int sx = (short)(lp & 0xFFFF);
+            int sy = (short)((lp >> 16) & 0xFFFF);
+            if (!ClientRectangle.Contains(PointToClient(new Point(sx, sy))))
+            {
+                IntPtr target = WheelTargetAt(sx, sy);
+                if (target != IntPtr.Zero)
+                {
+                    IntPtr res;
+                    SendMessageTimeout(target, (uint)m.Msg, m.WParam, m.LParam, 0x0002, 200, out res);
+                    if (++wheelFwd <= 3)
+                    {
+                        var sb = new StringBuilder(128);
+                        GetClassName(target, sb, sb.Capacity);
+                        LongLog("wheel fwd -> " + sb + " at " + sx + "," + sy);
+                    }
+                    return;
+                }
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    // Topmost visible foreign window covering the point. Our own windows (the
+    // overlay and this card) are skipped by process id, so the page underneath a
+    // full-screen overlay is still found.
+    IntPtr WheelTargetAt(int x, int y)
+    {
+        uint me = (uint)Process.GetCurrentProcess().Id;
+        for (IntPtr h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, 2))
+        {
+            if (!IsWindowVisible(h)) continue;
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid == me) continue;
+            int ex = GetWindowLong(h, -20);
+            if ((ex & 0x20) != 0 || (ex & 0x08000000) != 0) continue;   // tool / no-activate
+            WRECT r;
+            if (!GetWindowRect(h, out r)) continue;
+            if (x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom) return h;
+        }
+        return scrollTarget;
+    }
+
+    readonly Rectangle region;
+    readonly SnipForm owner;
+    readonly IntPtr scrollTarget;   // window to auto-scroll (sent wheel messages directly)
+    readonly System.Windows.Forms.Timer timer;
+    readonly Label info;
+    readonly PreviewBox preview;
+    Button autoBtn;
+    Panel root;
+    Point dragStart = Point.Empty;   // drag the frameless window by its preview area
+    bool dragging;
+    Bitmap result;          // accumulated tall image
+    Bitmap lastFrame;       // previous raw frame, for duplicate detection
+    Bitmap lastGood;        // previous frame that produced a valid match
+    int frameCount;
+    bool grabbing;
+    bool loggedFocus;
+    int wheelFwd;
+    public bool Accepted { get; private set; }
+
+    const int IgnoreSide = 24;   // skip this many px on each side (scrollbars/edges)
+
+    public LongCaptureForm(Rectangle region, SnipForm owner, IntPtr scrollTarget)
+    {
+        this.region = region;
+        this.owner = owner;
+        this.scrollTarget = scrollTarget;
+        Text = Program.T("长截图", "Long screenshot");
+        FormBorderStyle = FormBorderStyle.None;   // no system title bar — it wasted space
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        ShowInTaskbar = false;
+        KeyPreview = true;
+
+        bool dark = Program.DarkMode;
+        Color bg = dark ? Color.FromArgb(38, 38, 40) : Color.White;
+        Color fg = dark ? Color.FromArgb(230, 230, 232) : Color.FromArgb(40, 40, 44);
+        Color sub = dark ? Color.FromArgb(150, 150, 155) : Color.FromArgb(120, 120, 128);
+        Color accent = Color.FromArgb(64, 122, 214);
+        Color btnBg = dark ? Color.FromArgb(58, 58, 62) : Color.FromArgb(244, 244, 246);
+        BackColor = accent;   // thin border shows around the rounded root panel
+        ForeColor = fg;
+
+        // Preview height follows the selection height (clamped to the screen), so a
+        // short selection does not waste space and a tall one gets a usable preview.
+        var workArea = Screen.FromRectangle(region).WorkingArea;
+        int chromeH = 46 + 46 + 2;   // info + buttons + border
+        int maxPreview = Math.Max(220, workArea.Height - chromeH - 40);
+        int previewH = Math.Max(220, Math.Min(maxPreview, region.Height + 30));
+
+        // Rounded, slightly padded root card. The 1px gap forms a subtle border.
+        root = new Panel { Dock = DockStyle.Fill, BackColor = bg, Padding = new Padding(1) };
+        Controls.Add(root);
+
+        // Live preview of the stitched image, QQ/WeChat style.
+        preview = new PreviewBox { Dock = DockStyle.Top, Height = previewH, BackColor = dark ? Color.FromArgb(28, 28, 30) : Color.FromArgb(236, 237, 240), Margin = Padding.Empty };
+        root.Controls.Add(preview);
+        preview.MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) { dragging = true; dragStart = e.Location; } };
+        preview.MouseMove += (s, e) => { if (dragging) Location = new Point(Location.X + e.X - dragStart.X, Location.Y + e.Y - dragStart.Y); };
+        preview.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) dragging = false; };
+
+        // Info line: status (bold-ish, larger) + hint (small, grey).
+        info = new Label
+        {
+            Dock = DockStyle.Bottom,
+            Height = 46,
+            Padding = new Padding(12, 8, 12, 0),
+            Font = new Font("Microsoft YaHei UI", 9F),
+            TextAlign = ContentAlignment.TopLeft,
+            ForeColor = fg,
+            Text = Program.T("滚动鼠标滚轮开始…", "Scroll the wheel to begin..."),
+        };
+        root.Controls.Add(info);
+
+        var btnPanel = new Panel { Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(12, 4, 12, 10) };
+        var okBtn = MakeFlatButton(Program.T("完成", "Done"), accent, Color.White);
+        var cancelBtn = MakeFlatButton(Program.T("取消", "Cancel"), btnBg, fg);
+        autoBtn = MakeFlatButton(Program.T("自动滚", "AutoScroll"), btnBg, fg);
+        okBtn.Dock = DockStyle.Right; okBtn.Width = 92;
+        cancelBtn.Dock = DockStyle.Left; cancelBtn.Width = 92;
+        autoBtn.Dock = DockStyle.Fill;
+        okBtn.Click += (s, e) => Finish(true);
+        cancelBtn.Click += (s, e) => Finish(false);
+        autoBtn.Click += (s, e) =>
+        {
+            autoScroll = !autoScroll;
+            autoBtn.BackColor = autoScroll ? accent : btnBg;
+            autoBtn.ForeColor = autoScroll ? Color.White : fg;
+            LongLog("autoScroll=" + autoScroll);
+        };
+        // Dock fills from the BOTTOM of z-order up: add the Fill button first so it
+        // lands in the middle leftover, otherwise it eats all space and the others overlap.
+        btnPanel.Controls.Add(autoBtn);
+        btnPanel.Controls.Add(okBtn);
+        btnPanel.Controls.Add(cancelBtn);
+        root.Controls.Add(btnPanel);
+        ClientSize = new Size(330, previewH + chromeH);
+
+        // Rounded corners + drop shadow, like a QQ/WeChat floating card.
+        ApplyRoundCorners(14);
+
+        // QQ/WeChat: preview sits to the RIGHT of the selection, top-aligned.
+        // Fall back to the screen's right edge when it would not fit.
+        var area = workArea;
+        int wantX = region.Right + 12;
+        if (wantX + Width > area.Right) wantX = area.Right - Width - 12;   // fallback
+        if (wantX < area.Left) wantX = area.Left + 12;
+        int wantY = region.Top;
+        if (wantY + Height > area.Bottom) wantY = area.Bottom - Height - 12;
+        if (wantY < area.Top) wantY = area.Top + 12;
+        Location = new Point(wantX, wantY);
+
+        timer = new System.Windows.Forms.Timer { Interval = 90 };
+        timer.Tick += (s, e) => GrabTick();
+
+        KeyDown += (s, e) =>
+        {
+            if (e.KeyCode == Keys.Escape) Finish(false);
+            else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Return) Finish(true);
+        };
+    }
+
+    // Soft drop shadow on a borderless form (CS_DROPSHADOW = 0x20000).
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ClassStyle |= 0x20000;
+            return cp;
+        }
+    }
+
+    void ApplyRoundCorners(int radius)
+    {
+        int r = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(0, 0, r, r, 180, 90);
+        path.AddArc(Width - r, 0, r, r, 270, 90);
+        path.AddArc(Width - r, Height - r, r, r, 0, 90);
+        path.AddArc(0, Height - r, r, r, 90, 90);
+        path.CloseFigure();
+        Region = new Region(path);
+    }
+
+    static Button MakeFlatButton(string text, Color bg, Color fg)
+    {
+        var b = new Button
+        {
+            Text = text, FlatStyle = FlatStyle.Flat, BackColor = bg, ForeColor = fg,
+            Font = new Font("Microsoft YaHei UI", 9F), Cursor = Cursors.Hand,
+            UseVisualStyleBackColor = false,
+        };
+        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(
+            Math.Min(255, bg.R + (bg.R < 128 ? 18 : -18)),
+            Math.Min(255, bg.G + (bg.G < 128 ? 18 : -18)),
+            Math.Min(255, bg.B + (bg.B < 128 ? 18 : -18)));
+        return b;
+    }
+
+    void Finish(bool accept)
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        Accepted = accept;
+        timer.Stop();
+        Close();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        // No WDA exclusion: it would make this window invisible to WeChat/QQ's
+        // snipping tools too. It sits beside the selection, so it never lands in
+        // the captured (selection-only) frames anyway.
+        try { System.IO.File.Delete(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dsh-long-diag.log")); } catch { }
+        LongLog("start region=" + region);
+        // First frame is the baseline.
+        lastFrame = GrabUnderlying();
+        LongLog("first frame grabbed=" + (lastFrame != null));
+        result = (Bitmap)lastFrame.Clone();
+        preview.Source = result;
+        frameCount = 1;
+        UpdateInfo();
+        timer.Start();
+    }
+
+    // The owner overlay has a real hole punched over the selection, so the screen
+    // at that rectangle is the live window. Grab it directly — no hide/show, no
+    // flicker. 'grabbing' just guards against timer re-entry.
+    Bitmap GrabUnderlying()
+    {
+        if (grabbing) return null;
+        grabbing = true;
+        // The progress window may overlap the selection (wide selections push it
+        // onto the region). Exclude it for the few ms of the grab, then restore —
+        // so it stays visible to WeChat/QQ screenshots but never pollutes a frame.
+        bool excluded = false;
+        try
+        {
+            if (IsHandleCreated && !IsDisposed)
+            {
+                SetWindowDisplayAffinity(Handle, WDA_EXCLUDE);
+                excluded = true;
+            }
+            return SnipForm.GrabRegionPublic(region);
+        }
+        finally
+        {
+            if (excluded && !IsDisposed)
+                SetWindowDisplayAffinity(Handle, 0u);
+            grabbing = false;
+        }
+    }
+
+    void UpdateInfo()
+    {
+        int h = result != null ? result.Height : 0;
+        info.Text = Program.T(
+            "已拼接 " + frameCount + " 帧 · 高度 " + h + " px\n滚动鼠标滚轮，Enter 完成 · Esc 取消",
+            "Stitched " + frameCount + " frames · height " + h + " px\nScroll wheel, Enter finish · Esc cancel");
+        preview.Source = result;
+        preview.Invalidate();
+    }
+
+    int sameCount;   // consecutive frames with no forward progress
+
+    void LongLog(string msg)
+    {
+        try { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dsh-long-diag.log"),
+            DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg + "\r\n"); } catch { }
+    }
+
+    bool autoScroll;   // optional: tool scrolls for you; default = you scroll by hand
+
+    void GrabTick()
+    {
+        try
+        {
+            // Optional auto-scroll: send a wheel message DIRECTLY to the target
+            // window. This does not move the mouse or steal input — unlike
+            // mouse_event, which scrolls whatever is under the cursor. Default OFF.
+            if (autoScroll && scrollTarget != IntPtr.Zero)
+            {
+                try
+                {
+                    IntPtr wp = (IntPtr)unchecked((int)(0xFF88u << 16));   // delta = -120 (down)
+                    IntPtr lp = (IntPtr)(region.X + region.Width / 2 | (region.Y + region.Height / 2) << 16);
+                    IntPtr res;
+                    SendMessageTimeout(scrollTarget, 0x020A, wp, lp, 0x0002, 100, out res);
+                }
+                catch { }
+                System.Threading.Thread.Sleep(120);
+            }
+
+            Bitmap cur = GrabUnderlying();
+            if (cur == null) return;
+
+            if (!loggedFocus)
+            {
+                loggedFocus = true;
+                IntPtr fg = GetForegroundWindow();
+                var sb = new StringBuilder(128);
+                if (fg != IntPtr.Zero) GetClassName(fg, sb, sb.Capacity);
+                uint fpid;
+                GetWindowThreadProcessId(fg, out fpid);
+                var tb = new StringBuilder(128);
+                if (scrollTarget != IntPtr.Zero) GetClassName(scrollTarget, tb, tb.Capacity);
+                LongLog("focus=" + sb + " pid=" + fpid + " target=" + tb + " wheelFwd=" + wheelFwd);
+            }
+
+            // Identical frame = no new content yet. Just skip it; NEVER auto-finish —
+            // the user decides when they have scrolled enough.
+            if (lastFrame != null && ImagesEqual(lastFrame, cur))
+            {
+                LongLog("no change (waiting for scroll) frames=" + frameCount);
+                cur.Dispose();
+                return;
+            }
+
+            Bitmap merged = Stitch(result, cur, lastGood ?? lastFrame);
+            if (merged != null)
+            {
+                result?.Dispose();
+                result = merged;
+                lastGood?.Dispose();
+                lastGood = (Bitmap)cur.Clone();
+                frameCount++;
+                sameCount = 0;
+                LongLog("stitch ok frames=" + frameCount + " height=" + result.Height);
+                UpdateInfo();
+            }
+            else
+            {
+                LongLog("stitch FAILED matchCount=" + LongCaptureForm.LastMatchCount + " need>=" + Math.Max(12, cur.Height / 8) + " frames=" + frameCount);
+            }
+            lastFrame?.Dispose();
+            lastFrame = cur;
+        }
+        catch (Exception ex) { LongLog("EX " + ex.GetType().Name + " " + ex.Message); }
+    }
+
+    public Bitmap GetResult()
+    {
+        return result == null ? null : (Bitmap)result.Clone();
+    }
+
+    // Compare two equal-sized frames, ignoring alpha, over a sparse sample.
+    static bool ImagesEqual(Bitmap a, Bitmap b)
+    {
+        if (a.Width != b.Width || a.Height != b.Height) return false;
+        int step = Math.Max(1, a.Height / 16);
+        for (int y = 0; y < a.Height; y += step)
+        {
+            for (int x = 0; x < a.Width; x += 8)
+            {
+                if (a.GetPixel(x, y).ToArgb() != b.GetPixel(x, y).ToArgb()) return false;
+            }
+        }
+        return true;
+    }
+
+    public static int LastMatchCount;   // diagnostic: best overlap found on last Stitch
+
+    // Row "signature": the row downsampled to N greyscale samples. Browsers re-render
+    // after a scroll, so consecutive frames never match byte-for-byte (sub-pixel
+    // antialiasing) — comparing signatures and taking the SMALLEST difference is the
+    // only approach that survives real pages. Pure-colour rows are skipped as anchors
+    // because they match everywhere and would land the stitch at a random offset.
+    static void RowSig(IntPtr scan0, int stride, int row, int pixelsWide, int side, byte[] dst, int step, int n)
+    {
+        IntPtr p = scan0 + stride * row + side * 4;
+        for (int i = 0; i < n; i++)
+        {
+            int o = i * step * 4;
+            int b = Marshal.ReadByte(p, o);
+            int g = Marshal.ReadByte(p, o + 1);
+            int r = Marshal.ReadByte(p, o + 2);
+            dst[i] = (byte)((r * 299 + g * 587 + b * 114) / 1000);
+        }
+    }
+
+    // Mean absolute difference between two signatures (0 = identical, 255 = opposite).
+    static int SigDiff(byte[] a, byte[] b, int n)
+    {
+        int sum = 0;
+        for (int i = 0; i < n; i++) sum += Math.Abs(a[i] - b[i]);
+        return n == 0 ? 255 : sum / n;
+    }
+
+    // How much visual "content" a row has (max-min). Flat rows score near 0.
+    static int SigRange(byte[] sig, int n)
+    {
+        int lo = 255, hi = 0;
+        for (int i = 0; i < n; i++) { if (sig[i] < lo) lo = sig[i]; if (sig[i] > hi) hi = sig[i]; }
+        return hi - lo;
+    }
+
+    static Bitmap Stitch(Bitmap result, Bitmap cur, Bitmap reference)
+    {
+        int h = cur.Height;
+        int side = Math.Min(IgnoreSide, result.Width / 4);
+        int pixelsWide = result.Width - side * 2;
+        if (pixelsWide < 16 || h < 8 || result.Height < 8) return null;
+
+        int step = Math.Max(1, pixelsWide / 180);   // ~180 samples per row
+        int n = pixelsWide / step;
+        if (n < 8) return null;
+        byte[] rSig = new byte[n], cSig = new byte[n];
+
+        var bdResult = result.LockBits(new Rectangle(0, 0, result.Width, result.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var bdCur = cur.LockBits(new Rectangle(0, 0, cur.Width, cur.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int bestRow = -1, bestDiff = int.MaxValue, avgVerify = 255;
+        try
+        {
+            int rs = bdResult.Stride, cs = bdCur.Stride;
+
+            // 1) Anchor: the bottom-most row of 'result' that actually has content.
+            int anchor = -1;
+            int anchorFloor = Math.Max(0, result.Height - h);
+            for (int r = result.Height - 1; r >= anchorFloor; r--)
+            {
+                RowSig(bdResult.Scan0, rs, r, pixelsWide, side, rSig, step, n);
+                if (SigRange(rSig, n) >= 14) { anchor = r; break; }
+            }
+            if (anchor < 0) { LastMatchCount = 0; return null; }
+
+            // 2) A single row is not enough: pages repeat similar lines (lists, table
+            //    rows), so match a whole BLOCK. Cache the template block above the
+            //    anchor, shortlist candidates by the anchor row, then score the block.
+            int blockH = Math.Min(48, Math.Min(anchor + 1, h));
+            if (blockH < 8) { LastMatchCount = 0; return null; }
+
+            byte[][] tpl = new byte[blockH][];
+            for (int k = 0; k < blockH; k++)
+            {
+                tpl[k] = new byte[n];
+                RowSig(bdResult.Scan0, rs, anchor - k, pixelsWide, side, tpl[k], step, n);
+            }
+
+            var cands = new List<KeyValuePair<int, int>>();   // (row, diff) shortlist
+            for (int cy = h - 1; cy >= blockH - 1; cy--)
+            {
+                RowSig(bdCur.Scan0, cs, cy, pixelsWide, side, cSig, step, n);
+                int d = SigDiff(tpl[0], cSig, n);
+                if (d <= 26) cands.Add(new KeyValuePair<int, int>(cy, d));
+            }
+            cands.Sort((x, y) => x.Value.CompareTo(y.Value));
+            int take = Math.Min(14, cands.Count);
+            byte[] tmp = new byte[n];
+            for (int ci = 0; ci < take; ci++)
+            {
+                int row = cands[ci].Key;
+                int sum = 0;
+                for (int k = 0; k < blockH; k++)
+                {
+                    RowSig(bdCur.Scan0, cs, row - k, pixelsWide, side, tmp, step, n);
+                    sum += SigDiff(tpl[k], tmp, n);
+                }
+                int avg = sum / blockH;
+                if (avg < bestDiff) { bestDiff = avg; bestRow = row; avgVerify = avg; }
+            }
+            if (bestRow < 0) { LastMatchCount = 0; return null; }
+        }
+        finally
+        {
+            result.UnlockBits(bdResult);
+            cur.UnlockBits(bdCur);
+        }
+
+        // bestDiff is the mean per-row difference over a 48-row block. A genuine
+        // scroll overlap with re-render noise sits around 1-6; unrelated content far above.
+        bool trusted = bestDiff <= 9;
+        LastMatchCount = trusted ? (h - bestRow - 1) : 0;
+        if (!trusted) return null;
+
+        int newRows = h - bestRow - 1;
+        if (newRows <= 0) return null;   // no forward progress
+
+        var merged = new Bitmap(result.Width, result.Height + newRows);
+        using (var g = Graphics.FromImage(merged))
+        {
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.DrawImage(result, 0, 0);
+            // Append the part of 'cur' below the matched overlap.
+            g.DrawImage(cur,
+                new Rectangle(0, result.Height, result.Width, newRows),
+                new Rectangle(0, bestRow + 1, cur.Width, newRows),
+                GraphicsUnit.Pixel);
+        }
+        return merged;
     }
 }
 
